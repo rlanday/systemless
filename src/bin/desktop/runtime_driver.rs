@@ -553,6 +553,7 @@ impl GuiDriver {
         mut safe_point: impl FnMut(&mut FixtureRunner, &mut HostMouseReleaseLatch) -> bool,
     ) {
         let _timing = FramePhaseTimer::new("CPU and audio frame");
+        self.diag_gui_play_step();
         let Some(runner) = self.runner.as_ref() else {
             return;
         };
@@ -1005,5 +1006,149 @@ mod snapshot_tests {
                 .mouse_position(),
             (7, 11)
         );
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct DiagGuiPlayFile {
+    actions: Vec<DiagGuiPlayAction>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum DiagGuiPlayAction {
+    Run { ticks: u32 },
+    MouseMove { v: i16, h: i16 },
+    MouseDown { v: i16, h: i16 },
+    MouseUp { v: i16, h: i16 },
+    KeyDown { key: u8, ch: u8 },
+    KeyUp { key: u8, ch: u8 },
+    Mark { name: String },
+    Exit,
+}
+
+struct DiagGuiTimedStep {
+    at: u32,
+    action: DiagGuiPlayAction,
+}
+
+struct DiagGuiPlayState {
+    steps: Vec<DiagGuiTimedStep>,
+    next: usize,
+    base_tick: Option<u32>,
+    exit_requested: bool,
+}
+
+static DIAG_GUI_EXIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DIAG_HOST_QUEUE: std::sync::OnceLock<std::sync::Mutex<std::collections::VecDeque<u8>>> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn diag_gui_exit_requested() -> bool {
+    DIAG_GUI_EXIT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn take_diag_host_action() -> Option<u8> {
+    let queue = DIAG_HOST_QUEUE.get()?;
+    queue.lock().ok()?.pop_front()
+}
+
+impl GuiDriver {
+    fn diag_gui_play_step(&mut self) {
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ENABLED.get_or_init(|| std::env::var_os("SYSTEMLESS_GUI_PLAY_SCRIPT").is_some()) {
+            return;
+        }
+        static STATE: std::sync::OnceLock<std::sync::Mutex<DiagGuiPlayState>> =
+            std::sync::OnceLock::new();
+        let state_mutex = STATE.get_or_init(|| {
+            let path = std::env::var_os("SYSTEMLESS_GUI_PLAY_SCRIPT").unwrap();
+            let text = std::fs::read_to_string(&path).expect("read SYSTEMLESS_GUI_PLAY_SCRIPT");
+            let parsed: DiagGuiPlayFile =
+                serde_json::from_str(&text).expect("parse SYSTEMLESS_GUI_PLAY_SCRIPT");
+            let mut cur = 0u32;
+            let mut steps = Vec::new();
+            for action in parsed.actions {
+                if let DiagGuiPlayAction::Run { ticks } = action {
+                    cur = cur.saturating_add(ticks);
+                } else {
+                    steps.push(DiagGuiTimedStep { at: cur, action });
+                }
+            }
+            std::sync::Mutex::new(DiagGuiPlayState {
+                steps,
+                next: 0,
+                base_tick: None,
+                exit_requested: false,
+            })
+        });
+        let Some(runner) = self.runner.as_mut() else {
+            return;
+        };
+        let mut state = state_mutex.lock().unwrap();
+        if state.exit_requested {
+            return;
+        }
+        let base = *state.base_tick.get_or_insert_with(|| runner.guest_tick());
+        let elapsed = runner.guest_tick().wrapping_sub(base);
+        while state.next < state.steps.len() && state.steps[state.next].at <= elapsed {
+            match &state.steps[state.next].action {
+                DiagGuiPlayAction::Run { .. } => {}
+                DiagGuiPlayAction::MouseMove { v, h } => {
+                    runner.set_mouse_position(*v, *h);
+                    self.force_next_render = true;
+                }
+                DiagGuiPlayAction::MouseDown { v, h } => {
+                    self.mouse_release_latch.press();
+                    runner.push_mouse_down(*v, *h);
+                    self.force_next_render = true;
+                }
+                DiagGuiPlayAction::MouseUp { v, h } => {
+                    if let Some((rv, rh)) = self.mouse_release_latch.release((*v, *h)) {
+                        runner.push_mouse_up(rv, rh);
+                    }
+                    self.force_next_render = true;
+                }
+                DiagGuiPlayAction::KeyDown { key, ch } => {
+                    runner.push_key_down(*key, *ch);
+                    self.force_next_render = true;
+                }
+                DiagGuiPlayAction::KeyUp { key, ch } => {
+                    runner.push_key_up(*key, *ch);
+                    self.force_next_render = true;
+                }
+                DiagGuiPlayAction::Mark { name } => {
+                    eprintln!(
+                        "[GUI-MARK] {name} elapsed_tick={elapsed} guest_tick={}",
+                        runner.guest_tick()
+                    );
+                    let code = match name.as_str() {
+                        "host_overlay_on" => Some(1u8),
+                        "host_overlay_off" => Some(2u8),
+                        "host_resize_small" => Some(3u8),
+                        "host_resize_restore" => Some(4u8),
+                        _ => None,
+                    };
+                    if let Some(code) = code {
+                        DIAG_HOST_QUEUE
+                            .get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::new()))
+                            .lock()
+                            .unwrap()
+                            .push_back(code);
+                        self.force_next_render = true;
+                    }
+                }
+                DiagGuiPlayAction::Exit => {
+                    eprintln!(
+                        "[GUI-MARK] exit elapsed_tick={elapsed} guest_tick={}",
+                        runner.guest_tick()
+                    );
+                    state.exit_requested = true;
+                    DIAG_GUI_EXIT.store(true, std::sync::atomic::Ordering::Relaxed);
+                    state.next += 1;
+                    break;
+                }
+            }
+            state.next += 1;
+        }
     }
 }

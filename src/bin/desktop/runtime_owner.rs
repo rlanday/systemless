@@ -253,6 +253,10 @@ fn run(driver: &mut GuiDriver, mailbox: &RuntimeMailbox, native_integrations: bo
             driver.apply_command(command);
         }
         driver.flush_ready_mouse_release();
+        if super::runtime_driver::diag_gui_exit_requested() {
+            driver.sync_save_files(true);
+            break;
+        }
         if driver.guest_requested_exit() {
             if !driver.guest_exit_reported {
                 driver.sync_save_files(true);
