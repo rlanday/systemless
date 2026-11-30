@@ -5495,8 +5495,16 @@ mod tests {
         };
         let web_payload = payload.clone();
         stage_bbkr_installer_files(&mut payload);
-        assert_eq!(payload.files.len(), 7);
+        // The install disk's own PlayRoom shares its path with the staged
+        // copy, so it waits outside the payload while staged files move.
+        assert_eq!(payload.files.len(), 6);
+        assert_eq!(payload.packed_originals.len(), 1);
         place_installer_outputs_on_boot_volume(&mut payload);
+        restore_installer_media(&mut payload);
+        assert!(payload
+            .files
+            .iter()
+            .any(|file| file.name == "Install Disk/Color Playroom/PlayRoom"));
         assert!(payload.files.iter().any(|file| {
             file.name
                 == "Installed Applications/Install Disk/Color Playroom/PR Resources/MainPlayRoom.rsrc"
