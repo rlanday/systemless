@@ -235,9 +235,9 @@ fn pack_payload_files_for_web(file_entries: Vec<PayloadFile>) -> Result<Vec<u8>,
 }
 
 fn pack_payload_for_web(mut payload: Payload) -> Result<Vec<u8>, String> {
-    stage_bbkr_installer_files(&mut payload);
-    place_installer_outputs_on_boot_volume(&mut payload);
-    restore_installer_media(&mut payload);
+    let output_directory = installer_output_directory(&payload);
+    stage_bbkr_installer_files(&mut payload, &output_directory);
+    place_installer_outputs_on_boot_volume(&mut payload, &output_directory);
     if payload.volumes.is_empty() {
         return pack_payload_files_for_web(payload.files);
     }
@@ -3476,7 +3476,7 @@ fn payload_from_disk_image_with_shared_data(
 /// File Manager mutations there must still return wPrErr (Inside Macintosh:
 /// Files, pp. 2-127 and 2-144). Ordinary archives already on the boot volume
 /// retain their paths, including paths used by existing saved games.
-fn place_installer_outputs_on_boot_volume(payload: &mut Payload) {
+fn place_installer_outputs_on_boot_volume(payload: &mut Payload, destination: &str) {
     use crate::trap::dispatch::TrapDispatcher;
 
     let roots: Vec<_> = std::mem::take(&mut payload.installer_roots)
@@ -3490,25 +3490,6 @@ fn place_installer_outputs_on_boot_volume(payload: &mut Payload) {
         .collect();
     if roots.is_empty() {
         return;
-    }
-
-    // Choose an unused top-level boot directory deterministically, so loading
-    // the same archive restores the same paths and never merges with its media.
-    let occupied: Vec<_> = payload
-        .dirs
-        .iter()
-        .chain(payload.files.iter().map(|file| &file.name))
-        .chain(payload.volumes.iter().map(|(name, _)| name))
-        .map(|path| TrapDispatcher::normalize_vfs_path(path))
-        .collect();
-    let mut destination = "Installed Applications".to_string();
-    let mut suffix = 2;
-    while occupied
-        .iter()
-        .any(|path| vfs_path_matches_remove(path, &destination))
-    {
-        destination = format!("Installed Applications ({suffix})");
-        suffix += 1;
     }
     for path in payload
         .dirs
@@ -3525,13 +3506,39 @@ fn place_installer_outputs_on_boot_volume(payload: &mut Payload) {
     }
 }
 
+/// The top-level boot-volume directory that installer output goes to: the
+/// first unused of "Installed Applications", "Installed Applications (2)", …
+/// Chosen deterministically, so loading the same archive restores the same
+/// paths, and never merged with the payload's own media.
+fn installer_output_directory(payload: &Payload) -> String {
+    use crate::trap::dispatch::TrapDispatcher;
+
+    let occupied: Vec<_> = payload
+        .dirs
+        .iter()
+        .chain(payload.files.iter().map(|file| &file.name))
+        .chain(payload.volumes.iter().map(|(name, _)| name))
+        .map(|path| TrapDispatcher::normalize_vfs_path(path))
+        .collect();
+    let mut destination = "Installed Applications".to_string();
+    let mut suffix = 2;
+    while occupied
+        .iter()
+        .any(|path| vfs_path_matches_remove(path, &destination))
+    {
+        destination = format!("Installed Applications ({suffix})");
+        suffix += 1;
+    }
+    destination
+}
+
 /// Classic Installer scripts of type `bbkr` list Pascal paths for files copied
 /// from several source disks. Stage those files together on the boot volume so
 /// relative opens from the installed application resolve as they do on a Mac.
 /// Only accept a complete, unambiguous manifest with an application entry.
-fn stage_bbkr_installer_files(payload: &mut Payload) {
+fn stage_bbkr_installer_files(payload: &mut Payload, output_directory: &str) {
     let mut staged_files = Vec::new();
-    let mut staged_roots = Vec::new();
+    let mut staged_dirs = Vec::new();
     let mut staged_sources = Vec::new();
     for manifest in payload
         .files
@@ -3626,7 +3633,18 @@ fn stage_bbkr_installer_files(payload: &mut Payload) {
             }
             sources.push(matches[0].name.clone());
             let mut file = matches[0].clone();
-            file.name = format!("{install_volume}/{destination}");
+            // Staged copies go straight to the boot volume. The source
+            // media keep their own files and folders where they are.
+            file.name = crate::trap::dispatch::TrapDispatcher::normalize_vfs_path(&format!(
+                "{output_directory}/{install_volume}/{destination}"
+            ));
+            let mut parent = file.name.as_str();
+            while let Some((dir, _)) = parent.rsplit_once('/') {
+                if !staged_dirs.iter().any(|staged: &String| staged == dir) {
+                    staged_dirs.push(dir.to_string());
+                }
+                parent = dir;
+            }
             file.executable_priority = file.executable_priority.saturating_add(1);
             installed.push(file);
         }
@@ -3640,49 +3658,28 @@ fn stage_bbkr_installer_files(payload: &mut Payload) {
                 manifest.name
             );
         }
-        staged_roots.push(format!("{install_volume}/{install_root}"));
         staged_files.extend(installed);
         staged_sources.extend(sources);
     }
     // The staged copies are expanded for the installed application. The media
     // keeps each staged file as it is on its disk, so a real Installer run
     // from that media finds its 'SQUZ' files packed and expands them itself.
-    // A source whose path is also a staged copy's would move with the staged
-    // root to the boot volume, so it leaves the payload until that move is
-    // done and `restore_installer_media` puts it back.
-    let mut media = Vec::new();
-    let mut index = 0;
-    while index < payload.files.len() {
-        let name = payload.files[index].name.clone();
-        if !staged_sources.contains(&name) {
-            index += 1;
-            continue;
-        }
-        let original = payload
+    for file in payload
+        .files
+        .iter_mut()
+        .filter(|file| staged_sources.contains(&file.name))
+    {
+        if let Some(original) = payload
             .packed_originals
             .iter()
-            .find(|original| original.name == name)
-            .cloned();
-        if staged_files.iter().any(|staged| staged.name == name) {
-            let source = payload.files.remove(index);
-            media.push(original.unwrap_or(source));
-            continue;
+            .find(|original| original.name == file.name)
+        {
+            *file = original.clone();
         }
-        if let Some(original) = original {
-            payload.files[index] = original;
-        }
-        index += 1;
     }
-    payload.packed_originals = media;
-    payload.installer_roots.extend(staged_roots);
+    payload.packed_originals.clear();
+    payload.dirs.extend(staged_dirs);
     payload.files.extend(staged_files);
-}
-
-/// Return installer media files that staging set aside while their staged
-/// copies moved to the boot volume.
-fn restore_installer_media(payload: &mut Payload) {
-    let media = std::mem::take(&mut payload.packed_originals);
-    payload.files.extend(media);
 }
 
 fn insert_payload_into_vfs(
@@ -3690,9 +3687,9 @@ fn insert_payload_into_vfs(
     mut payload: Payload,
     executable_entry: &mut Option<ExecutableCandidate>,
 ) {
-    stage_bbkr_installer_files(&mut payload);
-    place_installer_outputs_on_boot_volume(&mut payload);
-    restore_installer_media(&mut payload);
+    let output_directory = installer_output_directory(&payload);
+    stage_bbkr_installer_files(&mut payload, &output_directory);
+    place_installer_outputs_on_boot_volume(&mut payload, &output_directory);
     for dir in payload.dirs {
         let normalized = crate::trap::dispatch::TrapDispatcher::normalize_vfs_path(&dir);
         runner.dispatcher_mut().ensure_vfs_directory(&normalized);
@@ -5494,17 +5491,21 @@ mod tests {
             packed_originals: Vec::new(),
         };
         let web_payload = payload.clone();
-        stage_bbkr_installer_files(&mut payload);
-        // The install disk's own PlayRoom shares its path with the staged
-        // copy, so it waits outside the payload while staged files move.
-        assert_eq!(payload.files.len(), 6);
-        assert_eq!(payload.packed_originals.len(), 1);
-        place_installer_outputs_on_boot_volume(&mut payload);
-        restore_installer_media(&mut payload);
+        let output_directory = installer_output_directory(&payload);
+        stage_bbkr_installer_files(&mut payload, &output_directory);
+        assert_eq!(payload.files.len(), 7);
+        place_installer_outputs_on_boot_volume(&mut payload, &output_directory);
+        // Staged copies go straight to the boot volume, so the install disk
+        // keeps its own PlayRoom, even though the installed copy has the same
+        // path below "Installed Applications".
         assert!(payload
             .files
             .iter()
             .any(|file| file.name == "Install Disk/Color Playroom/PlayRoom"));
+        assert!(payload
+            .dirs
+            .iter()
+            .any(|dir| dir == "Installed Applications/Install Disk/Color Playroom/PR Resources"));
         assert!(payload.files.iter().any(|file| {
             file.name
                 == "Installed Applications/Install Disk/Color Playroom/PR Resources/MainPlayRoom.rsrc"
@@ -5638,7 +5639,8 @@ mod tests {
 
         let mut writable = installer_on_source_volume();
         writable.volumes.clear();
-        place_installer_outputs_on_boot_volume(&mut writable);
+        let output_directory = installer_output_directory(&writable);
+        place_installer_outputs_on_boot_volume(&mut writable, &output_directory);
         assert_eq!(
             writable.files[1].name, "Disk 1/Install/Readme",
             "an installer already on the boot volume keeps existing save paths"
