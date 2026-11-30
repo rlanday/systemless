@@ -3412,11 +3412,26 @@ fn payload_from_disk_image_with_shared_data(
         installer_roots: Vec::new(),
         skipped_disk_image_errors: Vec::new(),
     };
+    // Apple's Installer copies 'SQUZ' files as they are and expands them
+    // itself, so a disk that carries one keeps them packed for it.
+    let keeps_squz_packed = files.iter().any(is_apple_installer_application);
     for (file, shared) in files.into_iter().zip(shared_data) {
         let data = shared.map_or_else(
             || ProcessForkBytes::from(file.data),
             ProcessForkBytes::from,
         );
+        if keeps_squz_packed && file.file_type == *b"SQUZ" && file.creator == *b"BrSq" {
+            payload.files.push(PayloadFile {
+                name: file.path,
+                data,
+                rsrc: file.rsrc,
+                file_type: file.file_type,
+                creator: file.creator,
+                finder_flags: file.finder_flags,
+                executable_priority,
+            });
+            continue;
+        }
         let file_payload = payload_from_forks(
             &file.path,
             data,
@@ -3435,6 +3450,11 @@ fn payload_from_disk_image_with_shared_data(
             .extend(file_payload.skipped_disk_image_errors);
     }
     Ok(payload)
+}
+
+/// Apple's Installer application ('APPL', creator 'bbkr').
+fn is_apple_installer_application(file: &crate::disk_image::DiskImageFile) -> bool {
+    file.file_type == *b"APPL" && file.creator == *b"bbkr"
 }
 
 /// Automatic installer expansion models an installation onto the boot volume,
