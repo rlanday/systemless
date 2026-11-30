@@ -5444,6 +5444,7 @@ mod tests {
             )],
             installer_roots: vec!["Disk 1/Install".into()],
             skipped_disk_image_errors: Vec::new(),
+            packed_originals: Vec::new(),
         }
     }
 
@@ -5490,6 +5491,7 @@ mod tests {
                 .collect(),
             installer_roots: Vec::new(),
             skipped_disk_image_errors: Vec::new(),
+            packed_originals: Vec::new(),
         };
         let web_payload = payload.clone();
         stage_bbkr_installer_files(&mut payload);
