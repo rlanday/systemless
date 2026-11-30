@@ -151,6 +151,7 @@ pub fn pack_game_sources_for_web(
         volumes: Vec::new(),
         installer_roots: Vec::new(),
         skipped_disk_image_errors: Vec::new(),
+        packed_originals: Vec::new(),
     };
     for source in sources {
         let source_payload = if is_stuffit_archive(source) {
@@ -513,6 +514,7 @@ pub fn mount_locked_volume_from_path(
         volumes: Vec::new(),
         installer_roots: Vec::new(),
         skipped_disk_image_errors: Vec::new(),
+        packed_originals: Vec::new(),
     };
     collect_host_directory(path, path, &mut payload, HostContainers::Preserve)?;
     let bytes: u64 = payload
@@ -803,6 +805,7 @@ fn load_stuffit(runner: &mut FixtureRunner, file_data: &[u8]) -> Result<LoadedAp
         volumes: Vec::new(),
         installer_roots: Vec::new(),
         skipped_disk_image_errors: Vec::new(),
+        packed_originals: Vec::new(),
     };
 
     for entry in &archive.entries {
@@ -834,6 +837,7 @@ fn load_stuffit(runner: &mut FixtureRunner, file_data: &[u8]) -> Result<LoadedAp
         payload
             .skipped_disk_image_errors
             .extend(entry_payload.skipped_disk_image_errors);
+        payload.packed_originals.extend(entry_payload.packed_originals);
     }
     let payload = expand_split_vise_payloads(payload)?;
     reject_filter_suite_without_host(&payload, runner)?;
@@ -1042,6 +1046,7 @@ fn launch_installed_disc_folder(
         volumes: Vec::new(),
         installer_roots: Vec::new(),
         skipped_disk_image_errors: Vec::new(),
+        packed_originals: Vec::new(),
     };
     mount_locked_volume_contents_with_shared_data(runner, image, shared_data)?;
     load_disk_image_payload(runner, payload)
@@ -1667,6 +1672,7 @@ fn payload_from_host_directory(root: &std::path::Path) -> Result<Payload, String
         volumes: Vec::new(),
         installer_roots: Vec::new(),
         skipped_disk_image_errors: Vec::new(),
+        packed_originals: Vec::new(),
     };
     collect_host_directory(root, root, &mut payload, HostContainers::Expand)?;
     Ok(payload)
@@ -1880,6 +1886,9 @@ struct Payload {
     /// Directories produced by expanding installers, rather than source media.
     installer_roots: Vec<String>,
     skipped_disk_image_errors: Vec<String>,
+    /// 'SQUZ' files as they are on their media, by name, for files expanded
+    /// on load. Installer staging puts these back on the source volumes.
+    packed_originals: Vec<PayloadFile>,
 }
 
 fn merge_payload(target: &mut Payload, source: Payload) {
@@ -1899,6 +1908,7 @@ fn merge_payload(target: &mut Payload, source: Payload) {
     target
         .skipped_disk_image_errors
         .extend(source.skipped_disk_image_errors);
+    target.packed_originals.extend(source.packed_originals);
 }
 
 #[derive(Clone, Debug)]
@@ -2196,6 +2206,7 @@ fn collect_zip_payload(file_data: &[u8]) -> Result<Payload, String> {
         volumes: Vec::new(),
         installer_roots: Vec::new(),
         skipped_disk_image_errors: Vec::new(),
+        packed_originals: Vec::new(),
     };
     for (index, path, directory) in members {
         if consumed.contains(&index) {
@@ -2353,6 +2364,7 @@ fn payload_from_stuffit_archive(
         volumes: Vec::new(),
         installer_roots: Vec::new(),
         skipped_disk_image_errors: Vec::new(),
+        packed_originals: Vec::new(),
     };
     for entry in archive.entries.iter().filter(|entry| !entry.is_folder) {
         let (data, rsrc) = entry
@@ -2376,6 +2388,7 @@ fn payload_from_stuffit_archive(
         payload
             .skipped_disk_image_errors
             .extend(entry_payload.skipped_disk_image_errors);
+        payload.packed_originals.extend(entry_payload.packed_originals);
     }
     for entry in archive.entries.iter().filter(|entry| entry.is_folder) {
         payload.dirs.push(entry.name.clone());
@@ -2745,6 +2758,7 @@ fn payload_from_forks(
             volumes: Vec::new(),
             installer_roots: Vec::new(),
             skipped_disk_image_errors: Vec::new(),
+            packed_originals: Vec::new(),
         };
         for file in files {
             let embedded = payload_from_forks(
@@ -2778,6 +2792,7 @@ fn payload_from_forks(
                 volumes: Vec::new(),
                 installer_roots: vec![name.to_string()],
                 skipped_disk_image_errors: Vec::new(),
+                packed_originals: Vec::new(),
             };
             for file in files {
                 let embedded_name = format!("{name}/{}", file.name);
@@ -2835,6 +2850,15 @@ fn payload_from_forks(
             volumes: Vec::new(),
             installer_roots: Vec::new(),
             skipped_disk_image_errors: Vec::new(),
+            packed_originals: vec![PayloadFile {
+                name: name.to_string(),
+                data,
+                rsrc,
+                file_type,
+                creator,
+                finder_flags,
+                executable_priority,
+            }],
         });
     }
 
@@ -2896,6 +2920,7 @@ fn payload_from_forks(
         volumes: Vec::new(),
         installer_roots: Vec::new(),
         skipped_disk_image_errors,
+        packed_originals: Vec::new(),
     })
 }
 
@@ -2922,6 +2947,7 @@ fn expand_installer_maker_payload(
         volumes: Vec::new(),
         installer_roots: vec![name.to_string()],
         skipped_disk_image_errors: Vec::new(),
+        packed_originals: Vec::new(),
     };
     // Installer component variants can have the same HFS path. Retain each
     // original fork under a separate parent instead of overwriting one in VFS.
@@ -3021,6 +3047,7 @@ fn expand_installer_maker_payload(
                     volumes: Vec::new(),
                     installer_roots: Vec::new(),
                     skipped_disk_image_errors: Vec::new(),
+                    packed_originals: Vec::new(),
                 }
             }
             Err(error) => return Err(error),
@@ -3034,6 +3061,7 @@ fn expand_installer_maker_payload(
         payload
             .skipped_disk_image_errors
             .extend(entry_payload.skipped_disk_image_errors);
+        payload.packed_originals.extend(entry_payload.packed_originals);
     }
 
     Ok(Some(payload))
@@ -3149,6 +3177,7 @@ fn expand_vise_payload(
         volumes: Vec::new(),
         installer_roots: vec![name.to_string()],
         skipped_disk_image_errors: Vec::new(),
+        packed_originals: Vec::new(),
     };
     let mut entries = archive.entries;
     apply_vise_locale_overlay(&mut entries);
@@ -3235,6 +3264,7 @@ fn expand_vise_payload(
         payload
             .skipped_disk_image_errors
             .extend(entry_payload.skipped_disk_image_errors);
+        payload.packed_originals.extend(entry_payload.packed_originals);
     }
 
     Ok(Some(payload))
@@ -3362,6 +3392,7 @@ fn expand_split_vise_payloads(mut payload: Payload) -> Result<Payload, String> {
         payload
             .skipped_disk_image_errors
             .extend(expanded.skipped_disk_image_errors);
+        payload.packed_originals.extend(expanded.packed_originals);
     }
 
     Ok(payload)
@@ -3411,6 +3442,7 @@ fn payload_from_disk_image_with_shared_data(
         volumes: vec![(volume_name, volume_info)],
         installer_roots: Vec::new(),
         skipped_disk_image_errors: Vec::new(),
+        packed_originals: Vec::new(),
     };
     for (file, shared) in files.into_iter().zip(shared_data) {
         let data = shared.map_or_else(
@@ -3433,6 +3465,7 @@ fn payload_from_disk_image_with_shared_data(
         payload
             .skipped_disk_image_errors
             .extend(file_payload.skipped_disk_image_errors);
+        payload.packed_originals.extend(file_payload.packed_originals);
     }
     Ok(payload)
 }
@@ -3498,6 +3531,7 @@ fn place_installer_outputs_on_boot_volume(payload: &mut Payload) {
 fn stage_bbkr_installer_files(payload: &mut Payload) {
     let mut staged_files = Vec::new();
     let mut staged_roots = Vec::new();
+    let mut staged_sources = Vec::new();
     for manifest in payload
         .files
         .iter()
@@ -3571,6 +3605,7 @@ fn stage_bbkr_installer_files(payload: &mut Payload) {
         }
 
         let mut installed = Vec::new();
+        let mut sources = Vec::new();
         let mut complete = true;
         for destination in destinations
             .iter()
@@ -3588,6 +3623,7 @@ fn stage_bbkr_installer_files(payload: &mut Payload) {
                 complete = false;
                 break;
             }
+            sources.push(matches[0].name.clone());
             let mut file = matches[0].clone();
             file.name = format!("{install_volume}/{destination}");
             file.executable_priority = file.executable_priority.saturating_add(1);
@@ -3605,6 +3641,23 @@ fn stage_bbkr_installer_files(payload: &mut Payload) {
         }
         staged_roots.push(format!("{install_volume}/{install_root}"));
         staged_files.extend(installed);
+        staged_sources.extend(sources);
+    }
+    // The staged copies are expanded for the installed application. The media
+    // keeps each staged file as it is on its disk, so a real Installer run
+    // from that media finds its 'SQUZ' files packed and expands them itself.
+    for file in payload
+        .files
+        .iter_mut()
+        .filter(|file| staged_sources.contains(&file.name))
+    {
+        if let Some(original) = payload
+            .packed_originals
+            .iter()
+            .find(|original| original.name == file.name)
+        {
+            *file = original.clone();
+        }
     }
     payload.installer_roots.extend(staged_roots);
     payload.files.extend(staged_files);
@@ -6014,6 +6067,7 @@ mod tests {
             volumes: vec![("Bolo™ CD".to_string(), info)],
             installer_roots: Vec::new(),
             skipped_disk_image_errors: Vec::new(),
+            packed_originals: Vec::new(),
         })
         .unwrap();
         let mut runner = new_runner();
@@ -6224,6 +6278,7 @@ mod tests {
             volumes: Vec::new(),
             installer_roots: Vec::new(),
             skipped_disk_image_errors: Vec::new(),
+            packed_originals: Vec::new(),
         };
         for name in ["Suite/Filter One", "Suite/Filter Two"] {
             payload.files.push(PayloadFile {
