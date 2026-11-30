@@ -237,6 +237,7 @@ fn pack_payload_files_for_web(file_entries: Vec<PayloadFile>) -> Result<Vec<u8>,
 fn pack_payload_for_web(mut payload: Payload) -> Result<Vec<u8>, String> {
     stage_bbkr_installer_files(&mut payload);
     place_installer_outputs_on_boot_volume(&mut payload);
+    restore_installer_media(&mut payload);
     if payload.volumes.is_empty() {
         return pack_payload_files_for_web(payload.files);
     }
@@ -3646,21 +3647,42 @@ fn stage_bbkr_installer_files(payload: &mut Payload) {
     // The staged copies are expanded for the installed application. The media
     // keeps each staged file as it is on its disk, so a real Installer run
     // from that media finds its 'SQUZ' files packed and expands them itself.
-    for file in payload
-        .files
-        .iter_mut()
-        .filter(|file| staged_sources.contains(&file.name))
-    {
-        if let Some(original) = payload
+    // A source whose path is also a staged copy's would move with the staged
+    // root to the boot volume, so it leaves the payload until that move is
+    // done and `restore_installer_media` puts it back.
+    let mut media = Vec::new();
+    let mut index = 0;
+    while index < payload.files.len() {
+        let name = payload.files[index].name.clone();
+        if !staged_sources.contains(&name) {
+            index += 1;
+            continue;
+        }
+        let original = payload
             .packed_originals
             .iter()
-            .find(|original| original.name == file.name)
-        {
-            *file = original.clone();
+            .find(|original| original.name == name)
+            .cloned();
+        if staged_files.iter().any(|staged| staged.name == name) {
+            let source = payload.files.remove(index);
+            media.push(original.unwrap_or(source));
+            continue;
         }
+        if let Some(original) = original {
+            payload.files[index] = original;
+        }
+        index += 1;
     }
+    payload.packed_originals = media;
     payload.installer_roots.extend(staged_roots);
     payload.files.extend(staged_files);
+}
+
+/// Return installer media files that staging set aside while their staged
+/// copies moved to the boot volume.
+fn restore_installer_media(payload: &mut Payload) {
+    let media = std::mem::take(&mut payload.packed_originals);
+    payload.files.extend(media);
 }
 
 fn insert_payload_into_vfs(
@@ -3670,6 +3692,7 @@ fn insert_payload_into_vfs(
 ) {
     stage_bbkr_installer_files(&mut payload);
     place_installer_outputs_on_boot_volume(&mut payload);
+    restore_installer_media(&mut payload);
     for dir in payload.dirs {
         let normalized = crate::trap::dispatch::TrapDispatcher::normalize_vfs_path(&dir);
         runner.dispatcher_mut().ensure_vfs_directory(&normalized);
