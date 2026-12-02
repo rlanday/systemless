@@ -1513,6 +1513,18 @@ impl App {
                         eprintln!("[GUI-LIFECYCLE] resize_1600x1160");
                     }
                 }
+                5 => {
+                    if let Some(window) = self.window.as_ref() {
+                        window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+                        eprintln!("[GUI-LIFECYCLE] fullscreen_on");
+                    }
+                }
+                6 => {
+                    if let Some(window) = self.window.as_ref() {
+                        window.set_fullscreen(None);
+                        eprintln!("[GUI-LIFECYCLE] fullscreen_off");
+                    }
+                }
                 _ => {}
             }
         }
