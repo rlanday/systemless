@@ -37,6 +37,9 @@ mod raster_layout;
 #[path = "desktop/software_present.rs"]
 mod software_present;
 #[cfg(target_os = "macos")]
+#[path = "desktop/fullscreen_transition.rs"]
+mod fullscreen_transition;
+#[cfg(target_os = "macos")]
 #[path = "desktop/mac_present.rs"]
 mod mac_present;
 
@@ -3610,6 +3613,8 @@ impl ApplicationHandler for App {
                     .create_window(window_attrs)
                     .expect("Failed to create window"),
             );
+            #[cfg(target_os = "macos")]
+            fullscreen_transition::install(&window);
             // The window manager may choose a different monitor from the
             // primary one. Resolve its actual DPI before showing the window.
             if self.display_scale.is_none() {
