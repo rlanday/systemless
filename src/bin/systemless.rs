@@ -4163,8 +4163,6 @@ fn run_gui(
     }
     event_loop.run_app(&mut app).expect("Event loop failed");
     drop(app);
-    #[cfg(target_os = "macos")]
-    metal_present::flush_gpu_metrics();
     frame_metrics::flush();
 }
 
