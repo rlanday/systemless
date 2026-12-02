@@ -1128,6 +1128,8 @@ impl GuiDriver {
                         "host_resize_restore" => Some(4u8),
                         "host_fullscreen_on" => Some(5u8),
                         "host_fullscreen_off" => Some(6u8),
+                        "host_simple_fullscreen_on" => Some(7u8),
+                        "host_simple_fullscreen_off" => Some(8u8),
                         _ => None,
                     };
                     if let Some(code) = code {

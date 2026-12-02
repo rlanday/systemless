@@ -1498,6 +1498,23 @@ impl App {
                             eprintln!("[GUI-LIFECYCLE] fullscreen_off");
                         }
                     }
+                    #[cfg(target_os = "macos")]
+                    7 | 8 => {
+                        if let Some(window) = self.window.as_ref() {
+                            use winit::platform::macos::WindowExtMacOS;
+                            let on = code == 7;
+                            // Simple full screen covers the menu bar and Dock
+                            // only while the application is active.
+                            if on {
+                                window.focus_window();
+                            }
+                            let changed = window.set_simple_fullscreen(on);
+                            eprintln!(
+                                "[GUI-LIFECYCLE] simple_fullscreen_{} changed={changed}",
+                                if on { "on" } else { "off" }
+                            );
+                        }
+                    }
                     _ => {}
                 }
             }
