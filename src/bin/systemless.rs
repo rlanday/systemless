@@ -1458,6 +1458,51 @@ impl App {
         }
     }
 
+    /// Diagnostic GUI play-script host actions (local only).
+    fn drain_diag_host_actions(&mut self) {
+            while let Some(code) = runtime_driver::take_diag_host_action() {
+                match code {
+                    1 => {
+                        self.debug_overlay_visible = true;
+                        self.force_next_render = true;
+                        eprintln!("[GUI-LIFECYCLE] overlay_on");
+                    }
+                    2 => {
+                        self.debug_overlay_visible = false;
+                        self.force_next_render = true;
+                        eprintln!("[GUI-LIFECYCLE] overlay_off");
+                    }
+                    3 => {
+                        if let Some(window) = self.window.as_ref() {
+                            let _ = window.request_inner_size(winit::dpi::LogicalSize::new(640.0, 480.0));
+                            self.force_next_render = true;
+                            eprintln!("[GUI-LIFECYCLE] resize_640x480");
+                        }
+                    }
+                    4 => {
+                        if let Some(window) = self.window.as_ref() {
+                            let _ = window.request_inner_size(winit::dpi::LogicalSize::new(1600.0, 1160.0));
+                            self.force_next_render = true;
+                            eprintln!("[GUI-LIFECYCLE] resize_1600x1160");
+                        }
+                    }
+                    5 => {
+                        if let Some(window) = self.window.as_ref() {
+                            window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+                            eprintln!("[GUI-LIFECYCLE] fullscreen_on");
+                        }
+                    }
+                    6 => {
+                        if let Some(window) = self.window.as_ref() {
+                            window.set_fullscreen(None);
+                            eprintln!("[GUI-LIFECYCLE] fullscreen_off");
+                        }
+                    }
+                    _ => {}
+                }
+            }
+    }
+
     fn poll_owner(&mut self, event_loop: &ActiveEventLoop) {
         use runtime_mailbox::RuntimeStatus;
         #[cfg(target_os = "macos")]
@@ -1487,47 +1532,7 @@ impl App {
         }
         self.sync_guest_cursor_warp();
         self.sync_native_state(event_loop);
-        while let Some(code) = runtime_driver::take_diag_host_action() {
-            match code {
-                1 => {
-                    self.debug_overlay_visible = true;
-                    self.force_next_render = true;
-                    eprintln!("[GUI-LIFECYCLE] overlay_on");
-                }
-                2 => {
-                    self.debug_overlay_visible = false;
-                    self.force_next_render = true;
-                    eprintln!("[GUI-LIFECYCLE] overlay_off");
-                }
-                3 => {
-                    if let Some(window) = self.window.as_ref() {
-                        let _ = window.request_inner_size(winit::dpi::LogicalSize::new(640.0, 480.0));
-                        self.force_next_render = true;
-                        eprintln!("[GUI-LIFECYCLE] resize_640x480");
-                    }
-                }
-                4 => {
-                    if let Some(window) = self.window.as_ref() {
-                        let _ = window.request_inner_size(winit::dpi::LogicalSize::new(1600.0, 1160.0));
-                        self.force_next_render = true;
-                        eprintln!("[GUI-LIFECYCLE] resize_1600x1160");
-                    }
-                }
-                5 => {
-                    if let Some(window) = self.window.as_ref() {
-                        window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
-                        eprintln!("[GUI-LIFECYCLE] fullscreen_on");
-                    }
-                }
-                6 => {
-                    if let Some(window) = self.window.as_ref() {
-                        window.set_fullscreen(None);
-                        eprintln!("[GUI-LIFECYCLE] fullscreen_off");
-                    }
-                }
-                _ => {}
-            }
-        }
+        self.drain_diag_host_actions();
         if has_frame && !self.closing {
             let now = std::time::Instant::now();
             self.update_debug_frame_stats(now);
@@ -3901,6 +3906,7 @@ impl ApplicationHandler for App {
             }
             return;
         }
+        self.drain_diag_host_actions();
         {
             let driver = self.driver.as_mut().expect("serial runtime");
             driver.force_next_render |= self.force_next_render;
