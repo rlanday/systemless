@@ -6,6 +6,7 @@ use super::{
 use image::RgbImage;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, fs, path::Path};
+thread_local! { static DIAG_MODE: std::cell::Cell<Option<(u32, u32, u16, u16, u16)>> = const { std::cell::Cell::new(None) }; }
 use systemless::systems::macintosh::memory::MemoryBus;
 
 #[derive(Debug, Deserialize)]
@@ -177,6 +178,16 @@ impl Execution<'_> {
                 / systemless::systems::macintosh::runner::DEFAULT_VBL_HZ
                 + self.remainder;
             self.remainder = samples.fract();
+            if std::env::var_os("SYSTEMLESS_DIAG_HIRES_SHOT").is_some() {
+                let d = self.runner.dispatcher();
+                let mode = d.screen_mode;
+                if mode.2 != 0 && self.runner.bus().outline_presentation_rgb().map(|(w, h, _, _)| (w, h)) != Some((u32::from(mode.2) * 4, u32::from(mode.3) * 4)) || DIAG_MODE.with(|m| m.get() != Some(mode)) {
+                    let palette = display::rgba_palette_from_clut_with_gamma(&d.device_clut, &d.device_gamma())
+                        .map(|word| { let [r, g, b, _] = word.to_le_bytes(); [r, g, b] });
+                    self.runner.bus_mut().prepare_outline_presentation(mode, palette);
+                    DIAG_MODE.with(|m| m.set(Some(mode)));
+                }
+            }
             let work = headless_time::frame(&mut self.runner, samples.floor() as usize);
             self.report.frontend_ticks += 1;
             self.report.guest_tick = self.runner.guest_tick();
@@ -265,6 +276,10 @@ impl Execution<'_> {
                     frame
                         .save(output.join(format!("{name}.png")))
                         .map_err(|e| e.to_string())?;
+                    if let Some((w, h, rgb, glyphs)) = self.runner.bus().outline_presentation_rgb() {
+                        eprintln!("[DIAG-HIRES] {name} {w}x{h} glyphs={glyphs}");
+                        RgbImage::from_raw(w, h, rgb).unwrap().save(output.join(format!("{name}-hires.png"))).map_err(|e| e.to_string())?;
+                    }
                     let differing_pixels = reference
                         .map(|dir| {
                             compare(
