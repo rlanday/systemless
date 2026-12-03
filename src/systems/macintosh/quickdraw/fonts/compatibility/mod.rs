@@ -16,7 +16,7 @@ const MONACO_UNITS_PER_EM: i32 = 2048;
 
 pub(super) fn bundled_advances(font_id: i16, size: i16) -> Option<&'static [u8; 95]> {
     match (font_id, size) {
-        (FONT_CHICAGO, 12) => Some(CHICAGO12_ADVANCES),
+        // (FONT_CHICAGO, 12) => Some(CHICAGO12_ADVANCES),  -- trial: ChicagoFLF keeps its own widths
         (FONT_APPLICATION | FONT_GENEVA, 9) => Some(GENEVA9_ADVANCES),
         _ => None,
     }
