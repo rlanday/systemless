@@ -188,3 +188,6 @@ debug = "line-tables-only"
 debug-assertions = true
 overflow-checks = true
 incremental = false
+
+[patch.crates-io]
+m68k = { path = "../m68k-tracked-017" }
