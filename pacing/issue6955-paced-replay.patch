@@ -1,0 +1,141 @@
+From 9feefb2d972c01c73ab9f19c39b4918bae3be8fb Mon Sep 17 00:00:00 2001
+From: Ryan Landay <rlanday@gmail.com>
+Date: Sat, 5 Dec 2026 22:08:01 +0800
+Subject: [PATCH] diag(headless): replay the desktop pacing loop under a
+ virtual host clock (local only)
+
+---
+ src/bin/desktop/headless_time.rs | 110 +++++++++++++++++++++++++++++++
+ 1 file changed, 110 insertions(+)
+
+diff --git a/src/bin/desktop/headless_time.rs b/src/bin/desktop/headless_time.rs
+index 988b1f180..ffa247a98 100644
+--- a/src/bin/desktop/headless_time.rs
++++ b/src/bin/desktop/headless_time.rs
+@@ -157,6 +157,10 @@ pub(super) fn run(
+     runner.prepare_text_presentation();
+     let instructions_per_tick = configure_realtime_execution_rate(&mut runner);
+     let mut debug_server = super::bind_headless_debug_server(debug_socket, &mut runner);
++    if let Ok(spec) = std::env::var("SYSTEMLESS_PACED_REPLAY") {
++        paced_replay(runner, script, ticks, &spec, theme, screen_depth);
++        return;
++    }
+     let start_tick = runner.guest_tick();
+     eprintln!(
+         "[HEADLESS-TIME] start frontend_ticks={ticks} guest_tick={start_tick} mac_seconds={start_time} input_clock=frontend_ticks instructions_per_tick={instructions_per_tick}"
+@@ -247,6 +251,112 @@ pub(super) fn run(
+     runner.print_opcode_histogram(24);
+ }
+ 
++/// Local measurement aid (#6955): drive the desktop `GuiDriver` pacing loop
++/// under a virtual host clock. Host time advances `cost_ns` per retired guest
++/// instruction inside a frame, `render_ms` per presented frame, and
++/// `stall_ms` after every `stall_period`-th frame, so a master/fix pair sees
++/// identical host conditions. Spec: `cost_ns,render_ms,stall_period,stall_ms`.
++fn paced_replay(
++    runner: FixtureRunner,
++    script: &[ScriptedInput],
++    ticks: u32,
++    spec: &str,
++    theme: UiThemeId,
++    screen_depth: Option<u16>,
++) {
++    use super::runtime_driver::GuiDriver;
++    use super::FRAME_DURATION;
++    use std::cell::Cell;
++    use std::time::{Duration, Instant};
++    let v: Vec<f64> = spec.split(',').map(|x| x.trim().parse().expect("SYSTEMLESS_PACED_REPLAY")).collect();
++    let (cost_ns, render_ms, stall_period, stall_ms) = (v[0], v[1], v[2] as u64, v[3]);
++    let ns = |n: f64| Duration::from_nanos(n.max(0.0) as u64);
++    let mut driver = GuiDriver::new("paced-replay".into(), false, false, false, screen_depth, theme);
++    driver.runner = Some(runner);
++    let base = Instant::now();
++    let end = base + FRAME_DURATION * ticks;
++    let mut t = base;
++    let mut next_event = 0usize;
++    let mut latencies: Vec<(usize, f64)> = Vec::new();
++    let (mut frames, mut behind2, mut snaps, mut advanced_when_behind2) = (0u64, 0u64, 0u64, [0u64; 4]);
++    let (mut deadline_ended, mut audio_count, mut audio_hash) = (0u64, 0u64, 0xcbf2_9ce4_8422_2325u64);
++    let mut captured = Vec::new();
++    while t < end {
++        let next = driver.next_frame_time.unwrap_or(t);
++        if t < next {
++            t = next;
++        }
++        let (target, _) = GuiDriver::next_frame_target(t, next);
++        driver.next_frame_time = Some(target);
++        let frame_now = t;
++        let runner = driver.runner.as_ref().unwrap();
++        let (tick0, instr0) = (runner.guest_tick(), runner.total_instructions());
++        let behind = driver
++            .start_time
++            .map_or(0, |s| GuiDriver::tick_due_at(s, target).saturating_sub(tick0));
++        let origin_before = driver.start_time;
++        let retired = Cell::new(instr0);
++        let clock = || frame_now + ns(cost_ns * (retired.get() - instr0) as f64);
++        driver.step_frame_with_safe_points(clock, |runner, latch| {
++            retired.set(runner.total_instructions());
++            let now = frame_now + ns(cost_ns * (retired.get() - instr0) as f64);
++            while let Some(event) = script.get(next_event) {
++                let arrival = base + FRAME_DURATION * event.at as u32;
++                if arrival > now || latch.requires_guest_progress() {
++                    break;
++                }
++                deliver(runner, latch, event.action);
++                latencies.push((event.at, now.duration_since(arrival).as_secs_f64() * 1000.0));
++                next_event += 1;
++            }
++            true
++        });
++        driver.flush_ready_mouse_release();
++        let runner = driver.runner.as_mut().unwrap();
++        let instr = runner.total_instructions() - instr0;
++        let cpu_end = frame_now + ns(cost_ns * instr as f64);
++        frames += 1;
++        if behind >= 2 {
++            behind2 += 1;
++            advanced_when_behind2[(runner.guest_tick() - tick0).min(3) as usize] += 1;
++            if cpu_end >= target.checked_sub(driver.render_headroom).unwrap_or(target) {
++                deadline_ended += 1;
++            }
++        }
++        snaps += u64::from(origin_before.is_some() && driver.start_time != origin_before);
++        runner.prepare_text_presentation();
++        runner.composite_frame();
++        runner.finish_gui_frame();
++        captured.clear();
++        runner.drain_audio_into(&mut captured);
++        audio_count += captured.len() as u64;
++        for &sample in &captured {
++            audio_hash = (audio_hash ^ u64::from(sample)).wrapping_mul(0x100_0000_01b3);
++        }
++        t = cpu_end + ns(render_ms * 1e6);
++        if stall_period > 0 && frames.is_multiple_of(stall_period) {
++            t += ns(stall_ms * 1e6);
++        }
++        if runner.is_halted() {
++            eprintln!("[PACED] halted at frame {frames}");
++            break;
++        }
++    }
++    let runner = driver.runner.as_ref().unwrap();
++    for (at, ms) in &latencies {
++        eprintln!("[PACED] input at_tick={at} applied_after_ms={ms:.2}");
++    }
++    let mean = latencies.iter().map(|x| x.1).sum::<f64>() / latencies.len().max(1) as f64;
++    let max = latencies.iter().map(|x| x.1).fold(0.0, f64::max);
++    eprintln!(
++        "[PACED] spec={spec} frames={frames} guest_tick={} instructions={} frames_2plus_behind={behind2} advanced_0_1_2_3={advanced_when_behind2:?} deadline_ended={deadline_ended} snaps={snaps} inputs={} input_latency_mean_ms={mean:.2} max_ms={max:.2} captured_mono_samples={audio_count} audio_hash={audio_hash:016x}",
++        runner.guest_tick(),
++        driver.total_instructions,
++        latencies.len(),
++    );
++    save_screenshot(runner, 9999);
++}
++
+ #[cfg(test)]
+ mod tests {
+     use super::*;
+-- 
+2.56.0
+

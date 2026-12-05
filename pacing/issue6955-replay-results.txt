@@ -1,0 +1,66 @@
+# #6955 paced replay results. Spec = cost_ns_per_guest_instruction,render_ms,stall_every_n_frames,stall_ms
+# master 4079ba492 + replay commit (base) vs + fix bbd785304 (fix). SimCity 2000 1.2 PowerPC, 3,026 frontend ticks, 26 scripted inputs.
+6955base-0.55 [PACED] spec=0.55,2,60,50 frames=2922 guest_tick=2822 instructions=5631310652 frames_2plus_behind=2711 advanced_0_1_2_3=[107, 2597, 7, 0] deadline_ended=0 snaps=74 inputs=26 input_latency_mean_ms=7.96 max_ms=16.87 captured_mono_samples=996558 audio_hash=6a5df49dbe69b109
+6955fix-0.55 [PACED] spec=0.55,2,60,50 frames=2922 guest_tick=2919 instructions=5823761436 frames_2plus_behind=285 advanced_0_1_2_3=[106, 74, 105, 0] deadline_ended=0 snaps=35 inputs=26 input_latency_mean_ms=7.90 max_ms=16.79 captured_mono_samples=999637 audio_hash=fd7be86ac8647adb
+6955base-2.2 [PACED] spec=2.2,2,60,50 frames=2913 guest_tick=2812 instructions=5611325256 frames_2plus_behind=2728 advanced_0_1_2_3=[107, 2615, 6, 0] deadline_ended=0 snaps=75 inputs=26 input_latency_mean_ms=6.89 max_ms=43.76 captured_mono_samples=996315 audio_hash=1cd9adbbdd37e379
+6955fix-2.2 [PACED] spec=2.2,2,60,50 frames=2913 guest_tick=2919 instructions=5823760941 frames_2plus_behind=301 advanced_0_1_2_3=[107, 79, 115, 0] deadline_ended=0 snaps=36 inputs=26 input_latency_mean_ms=6.66 max_ms=43.56 captured_mono_samples=999754 audio_hash=27f158eee3c695bd
+6955base-5.0 [PACED] spec=5.0,2,60,50 frames=2897 guest_tick=2797 instructions=5580445976 frames_2plus_behind=2733 advanced_0_1_2_3=[106, 2621, 6, 0] deadline_ended=0 snaps=75 inputs=26 input_latency_mean_ms=4.98 max_ms=43.41 captured_mono_samples=995652 audio_hash=f876c02876083688
+6955fix-5.0 [PACED] spec=5.0,2,60,50 frames=2897 guest_tick=2919 instructions=5823761565 frames_2plus_behind=416 advanced_0_1_2_3=[107, 178, 131, 0] deadline_ended=259 snaps=36 inputs=26 input_latency_mean_ms=4.38 max_ms=41.90 captured_mono_samples=999431 audio_hash=87310ba6d9770bcc
+6955base-5.0-again [PACED] spec=5.0,2,60,50 frames=2897 guest_tick=2797 instructions=5580445976 frames_2plus_behind=2733 advanced_0_1_2_3=[106, 2621, 6, 0] deadline_ended=0 snaps=75 inputs=26 input_latency_mean_ms=4.98 max_ms=43.41 captured_mono_samples=995652 audio_hash=f876c02876083688
+6955fix-5.0-again [PACED] spec=5.0,2,60,50 frames=2897 guest_tick=2919 instructions=5823761565 frames_2plus_behind=416 advanced_0_1_2_3=[107, 178, 131, 0] deadline_ended=259 snaps=36 inputs=26 input_latency_mean_ms=4.38 max_ms=41.90 captured_mono_samples=999431 audio_hash=87310ba6d9770bcc
+6955base-nostall [PACED] spec=0.55,2,0,0 frames=3027 guest_tick=2916 instructions=5817775627 frames_2plus_behind=442 advanced_0_1_2_3=[112, 328, 2, 0] deadline_ended=0 snaps=37 inputs=26 input_latency_mean_ms=0.00 max_ms=0.00 captured_mono_samples=999491 audio_hash=66c1b2d4ccb7b4c0
+6955fix-nostall [PACED] spec=0.55,2,0,0 frames=3027 guest_tick=2919 instructions=5823761601 frames_2plus_behind=118 advanced_0_1_2_3=[111, 2, 5, 0] deadline_ended=0 snaps=36 inputs=26 input_latency_mean_ms=0.00 max_ms=0.00 captured_mono_samples=999491 audio_hash=ee42effb12f4aa4a
+
+# per-input application delay, cost 5.0 (base then fix)
+base [PACED] input at_tick=600 applied_after_ms=0.18
+base [PACED] input at_tick=606 applied_after_ms=0.16
+base [PACED] input at_tick=626 applied_after_ms=21.45
+base [PACED] input at_tick=632 applied_after_ms=4.83
+base [PACED] input at_tick=812 applied_after_ms=0.24
+base [PACED] input at_tick=818 applied_after_ms=0.03
+base [PACED] input at_tick=998 applied_after_ms=0.17
+base [PACED] input at_tick=1004 applied_after_ms=0.13
+base [PACED] input at_tick=1364 applied_after_ms=5.18
+base [PACED] input at_tick=1370 applied_after_ms=5.18
+base [PACED] input at_tick=1850 applied_after_ms=2.38
+base [PACED] input at_tick=1856 applied_after_ms=2.38
+base [PACED] input at_tick=2336 applied_after_ms=0.33
+base [PACED] input at_tick=2356 applied_after_ms=16.33
+base [PACED] input at_tick=2386 applied_after_ms=2.54
+base [PACED] input at_tick=2476 applied_after_ms=0.57
+base [PACED] input at_tick=2482 applied_after_ms=0.58
+base [PACED] input at_tick=2506 applied_after_ms=43.41
+base [PACED] input at_tick=2512 applied_after_ms=0.21
+base [PACED] input at_tick=2536 applied_after_ms=0.25
+base [PACED] input at_tick=2542 applied_after_ms=0.12
+base [PACED] input at_tick=2566 applied_after_ms=0.16
+base [PACED] input at_tick=2572 applied_after_ms=5.66
+base [PACED] input at_tick=2596 applied_after_ms=5.66
+base [PACED] input at_tick=2611 applied_after_ms=5.66
+base [PACED] input at_tick=2621 applied_after_ms=5.66
+fix  [PACED] input at_tick=600 applied_after_ms=0.04
+fix  [PACED] input at_tick=606 applied_after_ms=0.04
+fix  [PACED] input at_tick=626 applied_after_ms=21.25
+fix  [PACED] input at_tick=632 applied_after_ms=4.63
+fix  [PACED] input at_tick=812 applied_after_ms=0.01
+fix  [PACED] input at_tick=818 applied_after_ms=0.46
+fix  [PACED] input at_tick=998 applied_after_ms=0.53
+fix  [PACED] input at_tick=1004 applied_after_ms=0.43
+fix  [PACED] input at_tick=1364 applied_after_ms=4.76
+fix  [PACED] input at_tick=1370 applied_after_ms=4.76
+fix  [PACED] input at_tick=1850 applied_after_ms=1.79
+fix  [PACED] input at_tick=1856 applied_after_ms=1.79
+fix  [PACED] input at_tick=2336 applied_after_ms=0.09
+fix  [PACED] input at_tick=2356 applied_after_ms=15.47
+fix  [PACED] input at_tick=2386 applied_after_ms=1.07
+fix  [PACED] input at_tick=2476 applied_after_ms=0.29
+fix  [PACED] input at_tick=2482 applied_after_ms=0.29
+fix  [PACED] input at_tick=2506 applied_after_ms=41.90
+fix  [PACED] input at_tick=2512 applied_after_ms=0.56
+fix  [PACED] input at_tick=2536 applied_after_ms=0.14
+fix  [PACED] input at_tick=2542 applied_after_ms=0.17
+fix  [PACED] input at_tick=2566 applied_after_ms=0.53
+fix  [PACED] input at_tick=2572 applied_after_ms=0.57
+fix  [PACED] input at_tick=2596 applied_after_ms=4.15
+fix  [PACED] input at_tick=2611 applied_after_ms=4.15
+fix  [PACED] input at_tick=2621 applied_after_ms=4.15
