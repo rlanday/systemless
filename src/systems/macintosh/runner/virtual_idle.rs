@@ -265,6 +265,72 @@ impl FixtureRunner {
         self.idle_cycle_probe.is_some() || self.idle_cycle_sleep.is_some()
     }
 
+    pub(crate) fn capture_probe_virtual_tracking(&self) -> Option<idle::ProbeVirtualTracking> {
+        if !self.virtual_idle_allowed() || self.virtual_idle_cycle.is_some() {
+            return None;
+        }
+        Some(idle::ProbeVirtualTracking {
+            prover: self.idle_prover_state(),
+            start_instructions: self.total_instructions,
+            executed: 0,
+            extra_units: Vec::new(),
+            reads_event_queue: false,
+            browser_bounded: true,
+            native_returns: self.native_trap_return_pcs(),
+            eligible: true,
+        })
+    }
+
+    /// Promote an active parking probe directly into a `PassRecorder` when a
+    /// non-quiescent trap is still journal-complete for `virtual_idle`. Keeps
+    /// the bus's armed write journal open so the loop proves on pass 1 instead
+    /// of burning two failed parking probes and re-probing a third time.
+    pub(crate) fn try_promote_probe_to_virtual_recorder(
+        &mut self,
+        opcode: u16,
+        null_event: bool,
+        input_selector: u32,
+    ) -> bool {
+        if !self.virtual_idle_allowed() || self.virtual_idle_cycle.is_some() {
+            return false;
+        }
+        let can_promote = self.idle_cycle_probe.as_ref().is_some_and(|probe| {
+            probe.virtual_pass.as_ref().is_some_and(|vp| {
+                vp.eligible
+                    && self.total_instructions.saturating_sub(vp.start_instructions)
+                        <= VIRTUAL_IDLE_MAX_PASS_STEPS
+                    && self.native_trap_call_count() == vp.native_returns.len()
+            })
+        });
+        if !can_promote || !self.virtual_pass_trap_is_plain_ignoring_journal(opcode, null_event, input_selector) {
+            return false;
+        }
+        let Some(probe) = self.idle_cycle_probe.take() else {
+            return false;
+        };
+        let Some(vp) = probe.virtual_pass else {
+            self.idle_cycle_probe = Some(probe);
+            return false;
+        };
+        self.mark_idle_cycle_site_busy(probe.trap_pc, probe.tick);
+        self.pass_recorder = Some(PassRecorder {
+            prover: vp.prover,
+            host: probe.host,
+            trap_pc: probe.trap_pc,
+            tick: probe.tick,
+            cpu: probe.cpu,
+            arrivals: probe.arrivals,
+            start_instructions: vp.start_instructions,
+            start_budget: probe.budget,
+            executed: vp.executed,
+            extra_units: vp.extra_units,
+            reads_event_queue: vp.reads_event_queue,
+            browser_bounded: vp.browser_bounded,
+            native_returns: vp.native_returns,
+        });
+        true
+    }
+
     /// Start observing a pass from the poll site at `trap_pc`.
     fn begin_pass_recording(&mut self, trap_pc: u32, tick: u32, cpu: CpuArchitecturalSnapshot) {
         self.bus.begin_write_probe();
@@ -312,6 +378,28 @@ impl FixtureRunner {
         input_selector: u32,
         extra_units: i32,
     ) {
+        if let Some(mut probe) = self.idle_cycle_probe.take() {
+            if let Some(vp) = probe.virtual_pass.as_mut().filter(|vp| vp.eligible) {
+                let offset = self.total_instructions.saturating_sub(vp.start_instructions);
+                vp.reads_event_queue |= virtual_idle_trap_reads_event_queue(opcode);
+                vp.browser_bounded &= self.dispatcher.last_trap_is_bounded_query(&self.bus);
+                let plain = offset <= VIRTUAL_IDLE_MAX_PASS_STEPS
+                    && self.native_trap_call_count() == vp.native_returns.len()
+                    && self.virtual_pass_trap_is_plain_ignoring_journal(
+                        opcode,
+                        null_event,
+                        input_selector,
+                    );
+                if extra_units > 0 {
+                    vp.extra_units.push((offset, i64::from(extra_units)));
+                }
+                if !plain {
+                    vp.eligible = false;
+                }
+            }
+            self.idle_cycle_probe = Some(probe);
+            return;
+        }
         let Some(mut recorder) = self.pass_recorder.take() else {
             return;
         };
@@ -336,10 +424,19 @@ impl FixtureRunner {
         null_event: bool,
         input_selector: u32,
     ) -> bool {
+        !self.idle_prover_owns_journal()
+            && self.virtual_pass_trap_is_plain_ignoring_journal(opcode, null_event, input_selector)
+    }
+
+    fn virtual_pass_trap_is_plain_ignoring_journal(
+        &self,
+        opcode: u16,
+        null_event: bool,
+        input_selector: u32,
+    ) -> bool {
         let sound_command_rejected = canonical_trap_number(opcode) == (true, 0x0003)
             && self.bus.read_word(self.m68k.cpu.core.a(7)) as i16 == SOUND_QUEUE_FULL;
-        !self.idle_prover_owns_journal()
-            && self.active_interrupt_callback.is_none()
+        self.active_interrupt_callback.is_none()
             && !(matches!(
                 canonical_trap_number(opcode),
                 (true, 0x0053 | 0x0055 | 0x0231 | 0x0232)

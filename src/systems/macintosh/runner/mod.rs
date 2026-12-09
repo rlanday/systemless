@@ -6335,6 +6335,7 @@ impl FixtureRunner {
         if wait_stats_enabled() {
             WS_PROBE_STARTS.fetch_add(1, AtomicOrdering::Relaxed);
         }
+        let virtual_pass = self.capture_probe_virtual_tracking();
         self.bus.begin_write_probe();
         self.idle_cycle_probe = Some(IdleCycleProbe {
             trap_pc,
@@ -6348,6 +6349,7 @@ impl FixtureRunner {
             menus: Vec::new(),
             arrivals: 0,
             budget: self.tick_budget,
+            virtual_pass,
         });
         self.idle_cycle_last_seen = Some((trap_pc, tick));
     }
@@ -6871,6 +6873,9 @@ impl FixtureRunner {
             hilite_menu_noop,
         );
         if !quiescent {
+            if self.try_promote_probe_to_virtual_recorder(opcode, null_event, input_selector) {
+                return null_event;
+            }
             ws_note_cancel_trap(opcode);
             self.note_idle_cycle_trap_cancel_site();
             self.cancel_idle_cycle_detector();
@@ -7958,9 +7963,18 @@ impl FixtureRunner {
             self.dispatcher
                 .append_pending_native_trap_return_pcs(&mut watch_buf);
             watch_buf.extend(self.debug_m68k_breakpoint_addresses());
-            if self.pass_recorder.is_some() && self.active_interrupt_callback.is_some() {
-                // Interrupt code is no part of the observed cycle.
-                self.cancel_pass_recording();
+            if self.active_interrupt_callback.is_some() {
+                if self.pass_recorder.is_some() {
+                    // Interrupt code is no part of the observed cycle.
+                    self.cancel_pass_recording();
+                }
+                if let Some(vp) = self
+                    .idle_cycle_probe
+                    .as_mut()
+                    .and_then(|p| p.virtual_pass.as_mut())
+                {
+                    vp.eligible = false;
+                }
             }
             let previous_mouse = self.bus.read_long(crate::memory::globals::addr::MOUSE_LOC2);
             if per_instruction {
@@ -7995,6 +8009,12 @@ impl FixtureRunner {
                 self.total_instructions = self.total_instructions.wrapping_add(executed as u64);
                 if let Some(recorder) = self.pass_recorder.as_mut() {
                     recorder.executed += executed as u64;
+                } else if let Some(vp) = self
+                    .idle_cycle_probe
+                    .as_mut()
+                    .and_then(|p| p.virtual_pass.as_mut())
+                {
+                    vp.executed += executed as u64;
                 }
                 if !sound_work_only {
                     let charge_units = executed as i32 - i32::from(precharged);
