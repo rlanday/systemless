@@ -136,6 +136,489 @@ impl CpuArchitecturalSnapshot {
             exception_processing: cpu.exception_processing,
         }
     }
+
+    /// Restore this architectural snapshot onto `cpu` for read-only
+    /// speculative execution of short spin-wait bodies.
+    pub(crate) fn apply_to(&self, cpu: &mut m68k::CpuCore) {
+        cpu.set_sr(self.sr);
+        cpu.dar = self.dar;
+        cpu.dar_save = self.dar_save;
+        cpu.sr_save = self.sr_save;
+        cpu.ppc = self.ppc;
+        cpu.sp = self.stack_pointers;
+        cpu.pc = self.pc;
+        cpu.vbr = self.vbr;
+        cpu.sfc = self.sfc;
+        cpu.dfc = self.dfc;
+        cpu.cacr = self.cacr;
+        cpu.caar = self.caar;
+        cpu.cacr_pending_ops = self.cacr_pending_ops;
+        cpu.itt0 = self.itt[0];
+        cpu.itt1 = self.itt[1];
+        cpu.dtt0 = self.dtt[0];
+        cpu.dtt1 = self.dtt[1];
+        cpu.ir = self.ir;
+        cpu.fpr = self.fpr;
+        cpu.fpiar = self.fpiar;
+        cpu.fpsr = self.fpsr;
+        cpu.fpcr = self.fpcr;
+        cpu.mmu_crp_aptr = self.mmu[0];
+        cpu.mmu_crp_limit = self.mmu[1];
+        cpu.mmu_srp_aptr = self.mmu[2];
+        cpu.mmu_srp_limit = self.mmu[3];
+        cpu.mmu_tc = self.mmu[4];
+        cpu.mmu_sr = self.mmu[5];
+        cpu.mmu_tt0 = self.mmu[6];
+        cpu.mmu_tt1 = self.mmu[7];
+        cpu.dacr0 = self.mmu[8];
+        cpu.dacr1 = self.mmu[9];
+        cpu.iacr0 = self.mmu[10];
+        cpu.iacr1 = self.mmu[11];
+        cpu.pcr = self.mmu[12];
+        cpu.buscr = self.mmu[13];
+        cpu.pmmu_enabled = self.pmmu_enabled;
+        cpu.int_level = self.int_level;
+        cpu.stopped = self.stopped;
+        cpu.change_of_flow = false;
+        cpu.loop_mode = self.loop_mode;
+        cpu.loop_body_word = self.loop_body_word;
+        cpu.loop_dbcc_word = self.loop_dbcc_word;
+        cpu.prefetch_queue = self.prefetch;
+        cpu.prefetch_count = self.prefetch_count;
+        cpu.consume_without_prefetch = self.consume_without_prefetch;
+        cpu.pending_sync_clocks = self.pending_sync_clocks;
+        cpu.run_mode = self.run_mode;
+        cpu.fpu_just_reset = self.fpu_just_reset;
+        cpu.reset_cycles = self.reset_cycles;
+        cpu.virq_state = self.virq_state;
+        cpu.nmi_pending = self.nmi_pending;
+        cpu.exception_processing = self.exception_processing;
+    }
+}
+
+/// Bounded read-only overlay bus for speculative evaluation of pure
+/// `_TickCount` spin-wait loops. Never mutates the live `MacMemoryBus`.
+struct DryRunBus<'a> {
+    bus: &'a crate::memory::MacMemoryBus,
+    writes: [(u32, u8); 32],
+    len: usize,
+    overflowed: bool,
+}
+
+impl<'a> DryRunBus<'a> {
+    fn new(bus: &'a crate::memory::MacMemoryBus, seed: &[(u32, u8)]) -> Self {
+        let mut writes = [(0u32, 0u8); 32];
+        let len = seed.len().min(32);
+        writes[..len].copy_from_slice(&seed[..len]);
+        Self {
+            bus,
+            writes,
+            len,
+            overflowed: seed.len() > 32,
+        }
+    }
+
+    fn seed_long(&mut self, addr: u32, value: u32) {
+        for (i, b) in value.to_be_bytes().into_iter().enumerate() {
+            self.record_write(addr.wrapping_add(i as u32), b);
+        }
+    }
+
+    fn record_write(&mut self, addr: u32, val: u8) {
+        if !self.bus.is_guest_address_writable(addr, 1) {
+            self.overflowed = true;
+            return;
+        }
+        for slot in &mut self.writes[..self.len] {
+            if slot.0 == addr {
+                slot.1 = val;
+                return;
+            }
+        }
+        if self.len < self.writes.len() {
+            self.writes[self.len] = (addr, val);
+            self.len += 1;
+        } else {
+            self.overflowed = true;
+        }
+    }
+
+    fn sorted_writes(&self) -> ([(u32, u8); 32], usize) {
+        let mut out = self.writes;
+        out[..self.len].sort_unstable_by_key(|&(a, _)| a);
+        (out, self.len)
+    }
+}
+
+impl m68k::AddressBus for DryRunBus<'_> {
+    fn read_byte(&mut self, addr: u32) -> u8 {
+        for &(a, v) in self.writes[..self.len].iter().rev() {
+            if a == addr {
+                return v;
+            }
+        }
+        crate::memory::MemoryBus::read_byte(self.bus, addr)
+    }
+
+    fn write_byte(&mut self, addr: u32, val: u8) {
+        self.record_write(addr, val);
+    }
+
+    fn read_word(&mut self, addr: u32) -> u16 {
+        let hi = self.read_byte(addr) as u16;
+        let lo = self.read_byte(addr.wrapping_add(1)) as u16;
+        (hi << 8) | lo
+    }
+
+    fn write_word(&mut self, addr: u32, val: u16) {
+        self.write_byte(addr, (val >> 8) as u8);
+        self.write_byte(addr.wrapping_add(1), val as u8);
+    }
+
+    fn read_long(&mut self, addr: u32) -> u32 {
+        let hi = self.read_word(addr) as u32;
+        let lo = self.read_word(addr.wrapping_add(2)) as u32;
+        (hi << 16) | lo
+    }
+
+    fn write_long(&mut self, addr: u32, val: u32) {
+        self.write_word(addr, (val >> 16) as u16);
+        self.write_word(addr.wrapping_add(2), val as u16);
+    }
+}
+
+enum DryRunOutcome {
+    Looped {
+        cpu: CpuArchitecturalSnapshot,
+        writes: ([(u32, u8); 32], usize),
+        loop_range: (u32, u32),
+    },
+    Exited {
+        cpu: CpuArchitecturalSnapshot,
+        writes: ([(u32, u8); 32], usize),
+    },
+    Unsafe,
+}
+
+const SPECULATIVE_SPIN_MAX_STEPS: usize = 16;
+
+fn eval_tickcount_pass(
+    dry_cpu: &mut m68k::CpuCore,
+    base_cpu: &CpuArchitecturalSnapshot,
+    cpu_type: m68k::CpuType,
+    bus: &crate::memory::MacMemoryBus,
+    sp: u32,
+    trap_pc: u32,
+    pc_after_trap: u32,
+    tick_value: u32,
+    seed_writes: &[(u32, u8)],
+    loop_range: Option<(u32, u32)>,
+) -> DryRunOutcome {
+    if dry_cpu.cpu_type != cpu_type {
+        dry_cpu.set_cpu_type(cpu_type);
+    }
+    base_cpu.apply_to(dry_cpu);
+    dry_cpu.pc = pc_after_trap;
+    dry_cpu.ppc = pc_after_trap;
+    dry_cpu.prefetch_count = 0;
+    dry_cpu.consume_without_prefetch = false;
+    let mut dry_bus = DryRunBus::new(bus, seed_writes);
+    dry_bus.seed_long(0x016A, tick_value);
+    dry_bus.seed_long(sp, tick_value);
+    if dry_bus.overflowed {
+        return DryRunOutcome::Unsafe;
+    }
+
+    let mut min_pc = trap_pc.min(pc_after_trap);
+    let mut max_pc = trap_pc.max(pc_after_trap);
+    for _ in 0..SPECULATIVE_SPIN_MAX_STEPS {
+        if let Some((lo_pc, hi_pc)) = loop_range {
+            if dry_cpu.pc < lo_pc || dry_cpu.pc > hi_pc {
+                return DryRunOutcome::Exited {
+                    cpu: CpuArchitecturalSnapshot::capture(dry_cpu),
+                    writes: dry_bus.sorted_writes(),
+                };
+            }
+        }
+        let step_pc = dry_cpu.pc;
+        min_pc = min_pc.min(step_pc);
+        max_pc = max_pc.max(step_pc);
+        match dry_cpu.step(&mut dry_bus) {
+            m68k::StepResult::Ok { .. } => {
+                if dry_bus.overflowed {
+                    return DryRunOutcome::Unsafe;
+                }
+            }
+            m68k::StepResult::AlineTrap { opcode } => {
+                if dry_bus.overflowed {
+                    return DryRunOutcome::Unsafe;
+                }
+                if opcode == 0xA975 && dry_cpu.ppc == trap_pc {
+                    if dry_cpu.a(7) != sp || (dry_cpu.get_sr() & 0xFF00) != (base_cpu.sr & 0xFF00) {
+                        return DryRunOutcome::Unsafe;
+                    }
+                    return DryRunOutcome::Looped {
+                        cpu: CpuArchitecturalSnapshot::capture(dry_cpu),
+                        writes: dry_bus.sorted_writes(),
+                        loop_range: (min_pc, max_pc),
+                    };
+                }
+                return DryRunOutcome::Unsafe;
+            }
+            _ => return DryRunOutcome::Unsafe,
+        }
+    }
+    if let Some((lo_pc, hi_pc)) = loop_range {
+        if dry_cpu.pc < lo_pc || dry_cpu.pc > hi_pc {
+            return DryRunOutcome::Exited {
+                cpu: CpuArchitecturalSnapshot::capture(dry_cpu),
+                writes: dry_bus.sorted_writes(),
+            };
+        }
+    }
+    DryRunOutcome::Unsafe
+}
+
+fn writes_match_effective(
+    bus: &crate::memory::MacMemoryBus,
+    a: &[(u32, u8)],
+    b: &[(u32, u8)],
+) -> bool {
+    let read_eff = |overlay: &[(u32, u8)], addr: u32| -> u8 {
+        overlay
+            .binary_search_by_key(&addr, |&(k, _)| k)
+            .map(|i| overlay[i].1)
+            .unwrap_or_else(|_| crate::memory::MemoryBus::read_byte(bus, addr))
+    };
+    a.iter().all(|&(addr, val)| read_eff(b, addr) == val)
+        && b.iter().all(|&(addr, val)| read_eff(a, addr) == val)
+}
+
+/// Speculatively evaluate a `_TickCount` spin-wait loop directly on the 68K
+/// ISA (without mutating guest RAM or CPU state) and return the exact first
+/// tick in `(now, now + SPIN_FASTFWD_MAX_TICKS]` at which the loop exits.
+///
+/// Replaces all hardcoded `_TickCount` opcode templates (A–I) with one
+/// ISA-faithful bisimulation check:
+/// 1. At `now`, two consecutive passes must loop back to `trap_pc` with
+///    identical CPU and overlay state (proving zero loop-carried state).
+/// 2. Exponential probe + binary search finds the first tick `target_tick`
+///    that falls through the backward branch.
+/// 3. The exit pass from the live CPU state at `target_tick` must match the
+///    exit pass after running the `target_tick - 1` spinning pass, proving
+///    skipping intermediate iterations leaves registers, flags, and RAM
+///    byte-for-byte identical.
+pub(crate) fn find_speculative_tickcount_exit_tick(
+    dry_cpu: &mut m68k::CpuCore,
+    live_cpu: &m68k::CpuCore,
+    bus: &crate::memory::MacMemoryBus,
+    pc_after_trap: u32,
+    now: u32,
+) -> Option<u32> {
+    let trap_pc = pc_after_trap.wrapping_sub(2);
+    if crate::memory::MemoryBus::read_word(bus, trap_pc) != 0xA975 {
+        return None;
+    }
+    let sp = live_cpu.a(7);
+    if !bus.is_guest_address_writable(sp, 4) {
+        return None;
+    }
+    let start = CpuArchitecturalSnapshot::capture(live_cpu);
+    let cpu_type = live_cpu.cpu_type;
+
+    // Pass 1 & 2 at `now`: verify it loops back to `_TickCount` idempotently.
+    let DryRunOutcome::Looped {
+        cpu: cpu1,
+        writes: (w1, w1_len),
+        loop_range,
+    } = eval_tickcount_pass(
+        dry_cpu,
+        &start,
+        cpu_type,
+        bus,
+        sp,
+        trap_pc,
+        pc_after_trap,
+        now,
+        &[],
+        None,
+    )
+    else {
+        return None;
+    };
+    let DryRunOutcome::Looped {
+        cpu: cpu2,
+        writes: (w2, w2_len),
+        ..
+    } = eval_tickcount_pass(
+        dry_cpu,
+        &cpu1,
+        cpu_type,
+        bus,
+        sp,
+        trap_pc,
+        pc_after_trap,
+        now,
+        &w1[..w1_len],
+        None,
+    )
+    else {
+        return None;
+    };
+    if cpu2 != cpu1 || w2_len != w1_len || w2[..w2_len] != w1[..w1_len] {
+        return None;
+    }
+
+    // Exponential probe for the first exiting tick within SPIN_FASTFWD_MAX_TICKS.
+    let mut lo = 0u32;
+    let mut step = 1u32;
+    let mut hi = None;
+    loop {
+        let probe = eval_tickcount_pass(
+            dry_cpu,
+            &start,
+            cpu_type,
+            bus,
+            sp,
+            trap_pc,
+            pc_after_trap,
+            now.wrapping_add(step),
+            &[],
+            Some(loop_range),
+        );
+        match probe {
+            DryRunOutcome::Looped { .. } => {
+                lo = step;
+                if step == SPIN_FASTFWD_MAX_TICKS {
+                    break;
+                }
+                step = step.saturating_mul(2).min(SPIN_FASTFWD_MAX_TICKS);
+            }
+            DryRunOutcome::Exited { .. } => {
+                hi = Some(step);
+                break;
+            }
+            DryRunOutcome::Unsafe => return None,
+        }
+    }
+    let mut hi = hi?;
+
+    // Binary search `(lo, hi]` for the exact first exiting tick.
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2;
+        match eval_tickcount_pass(
+            dry_cpu,
+            &start,
+            cpu_type,
+            bus,
+            sp,
+            trap_pc,
+            pc_after_trap,
+            now.wrapping_add(mid),
+            &[],
+            Some(loop_range),
+        ) {
+            DryRunOutcome::Looped { .. } => lo = mid,
+            DryRunOutcome::Exited { .. } => hi = mid,
+            DryRunOutcome::Unsafe => return None,
+        }
+    }
+
+    let pre_exit_tick = now.wrapping_add(lo);
+    let target_tick = now.wrapping_add(hi);
+
+    // Bisimulation check: verify `pre_exit_tick` is still an idempotent loop
+    // pass, and that exiting directly from `start` at `target_tick` reaches
+    // the exact same CPU + memory state as exiting after `pre_exit_tick`.
+    let DryRunOutcome::Looped {
+        cpu: lo_cpu1,
+        writes: (lo_w1, lo_w1_len),
+        ..
+    } = eval_tickcount_pass(
+        dry_cpu,
+        &start,
+        cpu_type,
+        bus,
+        sp,
+        trap_pc,
+        pc_after_trap,
+        pre_exit_tick,
+        &[],
+        Some(loop_range),
+    )
+    else {
+        return None;
+    };
+    let DryRunOutcome::Looped {
+        cpu: lo_cpu2,
+        writes: (lo_w2, lo_w2_len),
+        ..
+    } = eval_tickcount_pass(
+        dry_cpu,
+        &lo_cpu1,
+        cpu_type,
+        bus,
+        sp,
+        trap_pc,
+        pc_after_trap,
+        pre_exit_tick,
+        &lo_w1[..lo_w1_len],
+        Some(loop_range),
+    )
+    else {
+        return None;
+    };
+    if lo_cpu2 != lo_cpu1 || lo_w2_len != lo_w1_len || lo_w2[..lo_w2_len] != lo_w1[..lo_w1_len] {
+        return None;
+    }
+
+    let DryRunOutcome::Exited {
+        cpu: exit_direct_cpu,
+        writes: (exit_direct_w, exit_direct_len),
+    } = eval_tickcount_pass(
+        dry_cpu,
+        &start,
+        cpu_type,
+        bus,
+        sp,
+        trap_pc,
+        pc_after_trap,
+        target_tick,
+        &[],
+        Some(loop_range),
+    )
+    else {
+        return None;
+    };
+    let DryRunOutcome::Exited {
+        cpu: exit_after_lo_cpu,
+        writes: (exit_after_lo_w, exit_after_lo_len),
+    } = eval_tickcount_pass(
+        dry_cpu,
+        &lo_cpu1,
+        cpu_type,
+        bus,
+        sp,
+        trap_pc,
+        pc_after_trap,
+        target_tick,
+        &lo_w1[..lo_w1_len],
+        Some(loop_range),
+    )
+    else {
+        return None;
+    };
+    if exit_direct_cpu != exit_after_lo_cpu
+        || !writes_match_effective(
+            bus,
+            &exit_direct_w[..exit_direct_len],
+            &exit_after_lo_w[..exit_after_lo_len],
+        )
+    {
+        return None;
+    }
+
+    Some(target_tick)
 }
 
 /// An already-resident resource whose lookup was proven idempotent.
