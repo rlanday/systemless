@@ -3488,6 +3488,7 @@ dependencies = [
  "cranelift-jit",
  "cranelift-module",
  "rustc_apfloat",
+ "wasm-encoder 0.264.0",
 ]
 
 [[package]]
