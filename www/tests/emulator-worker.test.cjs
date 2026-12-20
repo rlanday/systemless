@@ -1055,3 +1055,104 @@ test('PPC wasm JIT rolls back table slots on stale reject or completeCompile thr
     assert.equal(growTable.get(i), null, `slot ${i} must be cleared after reject/throw rollback`);
   }
 });
+
+test('worker boot keeps PPC wasm JIT disabled when ppcWasmJit is omitted or false', async () => {
+  for (const bootFields of [{}, { ppcWasmJit: false }]) {
+    const enabledCalls = [];
+    let tableDispatchCalls = 0;
+    let takeCompilesCalls = 0;
+    const table = new WebAssembly.Table({ initial: 1, element: 'anyfunc' });
+    const w = bootableWorker({
+      wasmExports: { ...fakePpcJitExports(), __indirect_function_table: table },
+      createMachine: () => ({
+        saveFilesVersion: () => '0',
+        saveFiles: () => [],
+        setPpcWasmJitTableDispatch: () => { tableDispatchCalls += 1; },
+        setPpcWasmJitEnabled: v => { enabledCalls.push(v); return true; },
+        takePpcWasmJitCompiles: () => { takeCompilesCalls += 1; return []; },
+        takePpcWasmJitRetired: () => [],
+        completePpcWasmJitCompile: () => { throw new Error('must not compile when disabled'); },
+        cancelPpcWasmJitCompile: () => true,
+        runFrame: () => ({ lastSteps: 100, guestTick: 1, running: true, uiTracking: false }),
+        flushSaves: async () => {},
+        free() {},
+      }),
+    });
+
+    await w.boot(bootFields);
+    assert.ok(w.messages.some(m => m.type === 'ready'), 'boot must publish ready');
+    assert.deepEqual(enabledCalls, [false]);
+    assert.equal(tableDispatchCalls, 0);
+
+    await w.send('frame');
+    assert.equal(takeCompilesCalls, 0);
+
+    await w.send('shutdown');
+    assert.ok(w.messages.some(m => m.type === 'stopped'));
+  }
+});
+
+test('worker boot with ppcWasmJit enabled compiles, installs, executes a hot-loop region, and cleans up on shutdown', async () => {
+  const table = new WebAssembly.Table({ initial: 1, element: 'anyfunc' });
+  const enabledCalls = [];
+  let tableMode = null;
+  let queued = [{ id: 201, wasmBytes: MINIMAL_RUN_42_WASM }];
+  let installedSlot = null;
+  let regionRuns = 0;
+  let lastRegionResult = 0;
+
+  const w = bootableWorker({
+    wasmExports: { ...fakePpcJitExports(), __indirect_function_table: table },
+    createMachine: () => ({
+      saveFilesVersion: () => '0',
+      saveFiles: () => [],
+      ppcWasmJitFunctionTable: () => table,
+      setPpcWasmJitTableDispatch: v => { tableMode = v; },
+      setPpcWasmJitEnabled: v => { enabledCalls.push(v); return true; },
+      takePpcWasmJitCompiles: () => { const out = queued; queued = []; return out; },
+      takePpcWasmJitRetired: () => [],
+      completePpcWasmJitCompile: (id, slot) => {
+        assert.equal(id, 201);
+        assert.ok(slot > 0);
+        installedSlot = slot;
+        return true;
+      },
+      cancelPpcWasmJitCompile: () => true,
+      runFrame: () => {
+        if (installedSlot !== null) {
+          const fn = table.get(installedSlot);
+          assert.equal(typeof fn, 'function');
+          lastRegionResult = fn(0, 0);
+          regionRuns += 1;
+        }
+        return { lastSteps: 2048, guestTick: regionRuns + 1, running: true, uiTracking: false };
+      },
+      flushSaves: async () => {},
+      free() {},
+    }),
+  });
+
+  await w.boot({ ppcWasmJit: true });
+  assert.ok(w.messages.some(m => m.type === 'ready'));
+  assert.equal(tableMode, true);
+  assert.deepEqual(enabledCalls, [true]);
+
+  // Frame 1 pumps and asynchronously compiles + installs the queued region.
+  await w.send('frame');
+  const deadline = Date.now() + 2000;
+  while (installedSlot === null && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.ok(installedSlot !== null && installedSlot > 0, 'region must be installed into table');
+
+  // Frame 2 dispatches and executes the installed region from the function table.
+  await w.send('frame');
+  assert.equal(regionRuns, 1);
+  assert.equal(lastRegionResult, 42);
+
+  // Shutdown disables JIT before clearing the table slot.
+  await w.send('shutdown');
+  assert.deepEqual(enabledCalls, [true, false]);
+  assert.equal(table.get(installedSlot), null);
+  assert.ok(w.messages.some(m => m.type === 'stopped'));
+});

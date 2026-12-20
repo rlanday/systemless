@@ -2609,6 +2609,11 @@ async fn boot_catalogue_worker(
         "m68kWasmJit",
         &JsValue::from_bool(crate::m68k_wasm_jit::m68k_wasm_jit_from_query(&search)),
     );
+    set_js_property(
+        &message,
+        "ppcWasmJit",
+        &JsValue::from_bool(crate::ppc_wasm_jit::ppc_wasm_jit_from_query(&search)),
+    );
     let on_progress = Closure::wrap(Box::new(move |value: JsValue| {
         if let Some(progress) = value
             .as_string()
