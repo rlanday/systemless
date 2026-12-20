@@ -226,8 +226,8 @@ function stopPpcWasmJit() {
       }
       ppcWasmJit.allocatedSlots.clear();
     }
-    ppcWasmJit.runs.length = 0;
   }
+  if (ppcWasmJit) ppcWasmJit.runs = Object.create(null);
   ppcWasmJit = null;
 }
 
@@ -273,7 +273,7 @@ function startPpcWasmJit(wasmExports, enabled) {
     table,
     allocatedSlots: new Set(),
     nextHandle: 1,
-    runs: [null],
+    runs: Object.create(null),
     imports: {
       env: {
         memory: wasmExports.memory,
@@ -301,7 +301,7 @@ function pumpPpcWasmJit() {
       if (state.table) {
         releasePpcWasmJitSlot(state, handle);
       } else {
-        state.runs[handle] = null;
+        delete state.runs[handle];
       }
     }
   }
