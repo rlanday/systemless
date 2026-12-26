@@ -875,8 +875,6 @@ function fakePpcJitExports() {
   };
 }
 
-// Minimal valid WebAssembly module exporting `run(i32, i32) -> i32` returning 42.
-
 test('PPC wasm JIT compiles queued regions asynchronously and dispatches installed handles', async () => {
   const w = worker(() => 1, 6, false, { globals: { WebAssembly } });
   const installed = [];
@@ -1209,5 +1207,248 @@ test('worker boot with ppcWasmJit enabled compiles, installs, executes a hot-loo
   await w.send('shutdown');
   assert.deepEqual(enabledCalls, [true, false]);
   assert.equal(table.get(installedSlot), null);
+  assert.ok(w.messages.some(m => m.type === 'stopped'));
+});
+
+function makeMinimalRunConstWasm(value) {
+  return new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f,
+    0x03, 0x02, 0x01, 0x00,
+    0x07, 0x07, 0x01, 0x03, 0x72, 0x75, 0x6e, 0x00, 0x00,
+    0x0a, 0x06, 0x01, 0x04, 0x00, 0x41, value & 0x7f, 0x0b,
+  ]);
+}
+
+test('combined worker: both 68K and PPC wasm JIT off keeps both disabled and leaves table un-grown', async () => {
+  for (const bootFields of [{}, { m68kWasmJit: false, ppcWasmJit: false }]) {
+    const table = new WebAssembly.Table({ initial: 1, element: 'anyfunc' });
+    const m68kEnabled = [];
+    const ppcEnabled = [];
+    let m68kTakeCompiles = 0;
+    let ppcTakeCompiles = 0;
+
+    const w = bootableWorker({
+      wasmExports: {
+        ...fakeM68kJitExports(),
+        ...fakePpcJitExports(),
+        __indirect_function_table: table,
+      },
+      createMachine: () => ({
+        saveFilesVersion: () => '0',
+        saveFiles: () => [],
+        m68kWasmJitFunctionTable: () => table,
+        ppcWasmJitFunctionTable: () => table,
+        setM68kWasmJitTableDispatch: () => { throw new Error('must not configure 68K table when off'); },
+        setPpcWasmJitTableDispatch: () => { throw new Error('must not configure PPC table when off'); },
+        setM68kWasmJitEnabled: v => { m68kEnabled.push(v); return true; },
+        setPpcWasmJitEnabled: v => { ppcEnabled.push(v); return true; },
+        takeM68kWasmJitCompiles: () => { m68kTakeCompiles += 1; return []; },
+        takePpcWasmJitCompiles: () => { ppcTakeCompiles += 1; return []; },
+        takeM68kWasmJitRetired: () => [],
+        takePpcWasmJitRetired: () => [],
+        runFrame: () => ({ lastSteps: 100, guestTick: 1, running: true, uiTracking: false }),
+        flushSaves: async () => {},
+        free() {},
+      }),
+    });
+
+    await w.boot(bootFields);
+    assert.ok(w.messages.some(m => m.type === 'ready'));
+    assert.deepEqual(m68kEnabled, [false]);
+    assert.deepEqual(ppcEnabled, [false]);
+    assert.equal(table.length, 1, 'shared table must stay at original length when both switches are off');
+
+    await w.send('frame');
+    assert.equal(m68kTakeCompiles, 0);
+    assert.equal(ppcTakeCompiles, 0);
+    assert.equal(table.length, 1);
+
+    await w.send('shutdown');
+    assert.ok(w.messages.some(m => m.type === 'stopped'));
+  }
+});
+
+test('combined worker: 68K wasm JIT on and PPC off compiles and executes only 68K', async () => {
+  const table = new WebAssembly.Table({ initial: 1, element: 'anyfunc' });
+  const m68kEnabled = [];
+  const ppcEnabled = [];
+  let ppcTakeCompiles = 0;
+  let m68kQueued = [{ id: 1, wasmBytes: MINIMAL_RUN_42_WASM }];
+  let m68kSlot = null;
+
+  const w = bootableWorker({
+    wasmExports: {
+      ...fakeM68kJitExports(),
+      ...fakePpcJitExports(),
+      __indirect_function_table: table,
+    },
+    createMachine: () => ({
+      saveFilesVersion: () => '0',
+      saveFiles: () => [],
+      m68kWasmJitFunctionTable: () => table,
+      ppcWasmJitFunctionTable: () => table,
+      setM68kWasmJitTableDispatch: () => {},
+      setPpcWasmJitTableDispatch: () => { throw new Error('must not configure PPC table when off'); },
+      setM68kWasmJitEnabled: v => { m68kEnabled.push(v); return true; },
+      setPpcWasmJitEnabled: v => { ppcEnabled.push(v); return true; },
+      takeM68kWasmJitCompiles: () => { const out = m68kQueued; m68kQueued = []; return out; },
+      takePpcWasmJitCompiles: () => { ppcTakeCompiles += 1; return []; },
+      takeM68kWasmJitRetired: () => [],
+      takePpcWasmJitRetired: () => [],
+      completeM68kWasmJitCompile: (id, slot) => { assert.equal(id, 1); m68kSlot = slot; return true; },
+      completePpcWasmJitCompile: () => { throw new Error('must not compile PPC when off'); },
+      cancelM68kWasmJitCompile: () => true,
+      cancelPpcWasmJitCompile: () => true,
+      runFrame: () => ({ lastSteps: 100, guestTick: 1, running: true, uiTracking: false }),
+      flushSaves: async () => {},
+      free() {},
+    }),
+  });
+
+  await w.boot({ m68kWasmJit: true, ppcWasmJit: false });
+  assert.deepEqual(m68kEnabled, [true]);
+  assert.deepEqual(ppcEnabled, [false]);
+
+  await w.send('frame');
+  const deadline = Date.now() + 2000;
+  while (m68kSlot === null && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.ok(m68kSlot !== null && m68kSlot > 0);
+  assert.equal(table.get(m68kSlot)(0, 0), 42);
+  assert.equal(ppcTakeCompiles, 0);
+
+  await w.send('shutdown');
+  assert.deepEqual(m68kEnabled, [true, false]);
+  assert.deepEqual(ppcEnabled, [false]);
+  assert.equal(table.get(m68kSlot), null);
+  assert.ok(w.messages.some(m => m.type === 'stopped'));
+});
+
+test('combined worker: 68K wasm JIT off and PPC on compiles and executes only PPC', async () => {
+  const table = new WebAssembly.Table({ initial: 1, element: 'anyfunc' });
+  const m68kEnabled = [];
+  const ppcEnabled = [];
+  let m68kTakeCompiles = 0;
+  let ppcQueued = [{ id: 1, wasmBytes: MINIMAL_RUN_42_WASM }];
+  let ppcSlot = null;
+
+  const w = bootableWorker({
+    wasmExports: {
+      ...fakeM68kJitExports(),
+      ...fakePpcJitExports(),
+      __indirect_function_table: table,
+    },
+    createMachine: () => ({
+      saveFilesVersion: () => '0',
+      saveFiles: () => [],
+      m68kWasmJitFunctionTable: () => table,
+      ppcWasmJitFunctionTable: () => table,
+      setM68kWasmJitTableDispatch: () => { throw new Error('must not configure 68K table when off'); },
+      setPpcWasmJitTableDispatch: () => {},
+      setM68kWasmJitEnabled: v => { m68kEnabled.push(v); return true; },
+      setPpcWasmJitEnabled: v => { ppcEnabled.push(v); return true; },
+      takeM68kWasmJitCompiles: () => { m68kTakeCompiles += 1; return []; },
+      takePpcWasmJitCompiles: () => { const out = ppcQueued; ppcQueued = []; return out; },
+      takeM68kWasmJitRetired: () => [],
+      takePpcWasmJitRetired: () => [],
+      completeM68kWasmJitCompile: () => { throw new Error('must not compile 68K when off'); },
+      completePpcWasmJitCompile: (id, slot) => { assert.equal(id, 1); ppcSlot = slot; return true; },
+      cancelM68kWasmJitCompile: () => true,
+      cancelPpcWasmJitCompile: () => true,
+      runFrame: () => ({ lastSteps: 100, guestTick: 1, running: true, uiTracking: false }),
+      flushSaves: async () => {},
+      free() {},
+    }),
+  });
+
+  await w.boot({ m68kWasmJit: false, ppcWasmJit: true });
+  assert.deepEqual(m68kEnabled, [false]);
+  assert.deepEqual(ppcEnabled, [true]);
+
+  await w.send('frame');
+  const deadline = Date.now() + 2000;
+  while (ppcSlot === null && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.ok(ppcSlot !== null && ppcSlot > 0);
+  assert.equal(table.get(ppcSlot)(0, 0), 42);
+  assert.equal(m68kTakeCompiles, 0);
+
+  await w.send('shutdown');
+  assert.deepEqual(m68kEnabled, [false]);
+  assert.deepEqual(ppcEnabled, [true, false]);
+  assert.equal(table.get(ppcSlot), null);
+  assert.ok(w.messages.some(m => m.type === 'stopped'));
+});
+
+test('combined worker: both CPUs with colliding job ID 1 share one growable table and 68K retirement leaves PPC callable', async () => {
+  const table = new WebAssembly.Table({ initial: 1, element: 'anyfunc' });
+  const m68kEnabled = [];
+  const ppcEnabled = [];
+  let m68kQueued = [{ id: 1, wasmBytes: makeMinimalRunConstWasm(17) }];
+  let ppcQueued = [{ id: 1, wasmBytes: MINIMAL_RUN_42_WASM }];
+  let m68kRetired = [];
+  let m68kSlot = null;
+  let ppcSlot = null;
+
+  const w = bootableWorker({
+    wasmExports: {
+      ...fakeM68kJitExports(),
+      ...fakePpcJitExports(),
+      __indirect_function_table: table,
+    },
+    createMachine: () => ({
+      saveFilesVersion: () => '0',
+      saveFiles: () => [],
+      m68kWasmJitFunctionTable: () => table,
+      ppcWasmJitFunctionTable: () => table,
+      setM68kWasmJitTableDispatch: () => {},
+      setPpcWasmJitTableDispatch: () => {},
+      setM68kWasmJitEnabled: v => { m68kEnabled.push(v); return true; },
+      setPpcWasmJitEnabled: v => { ppcEnabled.push(v); return true; },
+      takeM68kWasmJitCompiles: () => { const out = m68kQueued; m68kQueued = []; return out; },
+      takePpcWasmJitCompiles: () => { const out = ppcQueued; ppcQueued = []; return out; },
+      takeM68kWasmJitRetired: () => { const out = m68kRetired; m68kRetired = []; return out; },
+      takePpcWasmJitRetired: () => [],
+      completeM68kWasmJitCompile: (id, slot) => { assert.equal(id, 1); m68kSlot = slot; return true; },
+      completePpcWasmJitCompile: (id, slot) => { assert.equal(id, 1); ppcSlot = slot; return true; },
+      cancelM68kWasmJitCompile: () => true,
+      cancelPpcWasmJitCompile: () => true,
+      runFrame: () => ({ lastSteps: 100, guestTick: 1, running: true, uiTracking: false }),
+      flushSaves: async () => {},
+      free() {},
+    }),
+  });
+
+  await w.boot({ m68kWasmJit: true, ppcWasmJit: true });
+  assert.deepEqual(m68kEnabled, [true]);
+  assert.deepEqual(ppcEnabled, [true]);
+
+  // Frame 1 installs both job ID 1 regions into distinct slots of the shared table.
+  await w.send('frame');
+  const deadline = Date.now() + 2000;
+  while ((m68kSlot === null || ppcSlot === null) && Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 5));
+  }
+  assert.ok(m68kSlot !== null && m68kSlot > 0);
+  assert.ok(ppcSlot !== null && ppcSlot > 0);
+  assert.notEqual(m68kSlot, ppcSlot, '68K and PPC must receive distinct slots in the shared table');
+  assert.equal(table.get(m68kSlot)(0, 0), 17);
+  assert.equal(table.get(ppcSlot)(0, 0), 42);
+
+  // Retiring the 68K slot clears only the 68K entry; PPC remains callable.
+  m68kRetired = [m68kSlot];
+  await w.send('frame');
+  assert.equal(table.get(m68kSlot), null, 'retired 68K slot must be cleared');
+  assert.equal(typeof table.get(ppcSlot), 'function', 'PPC slot must remain installed after 68K retirement');
+  assert.equal(table.get(ppcSlot)(0, 0), 42);
+
+  // Shutdown disables both sides and clears the remaining PPC slot.
+  await w.send('shutdown');
+  assert.deepEqual(m68kEnabled, [true, false]);
+  assert.deepEqual(ppcEnabled, [true, false]);
+  assert.equal(table.get(ppcSlot), null, 'shutdown must clear the remaining PPC slot');
   assert.ok(w.messages.some(m => m.type === 'stopped'));
 });
